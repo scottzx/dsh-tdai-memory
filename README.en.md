@@ -15,6 +15,32 @@ Bring TencentDB Agent Memory's layered memory system to [DeepSeek Harness](https
 
 Data defaults to `~/.memory-tencentdb/memory-tdai`, allowing existing data in that directory to be reused. Capture, extraction and recall depend on enabled settings, model connections and retrieval results; saving or recalling every detail is not guaranteed.
 
+## Fork: per-agent memory isolation
+
+This fork ([scottzx/dsh-tdai-memory](https://github.com/scottzx/dsh-tdai-memory), tracking upstream
+`0.4.9`) keeps TencentDB Agent Memory's design but isolates memory per agent. The upstream core has
+no user or tenant dimension, so each memory namespace gets its own store directory and its own
+`TdaiCore`:
+
+| Session | Namespace | Store |
+| --- | --- | --- |
+| `superagent-<id>` | `agent:<id>` | `<dataDir>/agents/<id>/` |
+| `superagent-companion-<id>` | `agent:<id>` | shares its specialist's store |
+| master Session, `worker-…`, unknown ids | `_shared` | `<dataDir>/agents/_shared/` |
+
+- One superagent's memories are never recalled, searched or written by another superagent; recall,
+  capture and both search tools resolve the calling Session's namespace.
+- On first start with an existing pre-fork store, `<dataDir>/vectors.db` (with its sidecars,
+  `.metadata/`, `session-id`, `conversations/`, `records/` and `scene_blocks/`) is moved once into
+  `<dataDir>/agents/_shared/`, so previously accumulated memories stay available to the shared
+  namespace. Nothing is deleted; if a legacy and a shared store both exist, both are left untouched
+  and a warning is logged once.
+- Cores are created lazily, one per namespace, sharing a single in-flight creation per namespace; a
+  failed creation is logged and retried on the next use, and a configuration reload or plugin
+  teardown destroys every core.
+- Set `isolatePerAgent: false` to fall back to the single shared store at `<dataDir>` (the pre-fork
+  layout). The rest of the configuration schema is unchanged.
+
 ## Compatibility and installation
 
 DSH Web / Desktop accepts host versions from `0.2.0-rc.2` onward at startup, including future prereleases. See [package.json](package.json) for the compatibility declaration. Node.js `>=22.18` is required.

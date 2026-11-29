@@ -1,6 +1,11 @@
 MIT License
 
 Copyright (c) 2026 Scorp1o117
+Copyright (c) 2026 contributors to the scottzx/dsh-tdai-memory fork
+
+This is a fork of https://github.com/Scorp1o117/dsh-tdai-memory that isolates memory per
+agent (one store and one core per superagent); the upstream copyright notice above is
+retained unchanged.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

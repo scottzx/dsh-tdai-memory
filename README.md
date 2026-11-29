@@ -15,6 +15,21 @@
 
 数据默认保存在 `~/.memory-tencentdb/memory-tdai`，可复用已有同目录记忆。记忆写入、提取和召回依赖启用状态、模型连接及检索结果，不保证每条信息都会被保存或召回。
 
+## 本分支：按 agent 隔离记忆
+
+本仓库是 [scottzx/dsh-tdai-memory](https://github.com/scottzx/dsh-tdai-memory) 分支（上游跟踪版本 `0.4.9`）。上游核心没有用户/租户维度，因此每个记忆命名空间各用独立的存储目录和独立的 `TdaiCore`：
+
+| Session | 命名空间 | 存储位置 |
+| --- | --- | --- |
+| `superagent-<id>` | `agent:<id>` | `<dataDir>/agents/<id>/` |
+| `superagent-companion-<id>` | `agent:<id>` | 与其 superagent 共用 |
+| 主 Session、`worker-…`、其他未知 id | `_shared` | `<dataDir>/agents/_shared/` |
+
+- 一个 superagent 的记忆不会被另一个 superagent 召回、检索或写入：召回、捕获和两个搜索工具都按调用方 Session 解析命名空间。
+- 首次启动时，若存在分支前的旧存储，`<dataDir>/vectors.db`（连同 `-wal`/`-shm`、`.metadata/`、`session-id`、`conversations/`、`records/`、`scene_blocks/`）会一次性移入 `<dataDir>/agents/_shared/`，已有记忆仍然可用。不会删除未迁移的数据；旧存储与共享存储同时存在时两者都不动，并只记录一次警告。
+- 每个命名空间的 core 按需懒创建，同一命名空间的并发调用共享一次创建过程；创建失败会记录日志并在下次使用时重试；配置重载或插件卸载会销毁全部 core。
+- 配置 `isolatePerAgent: false` 可退回 `<dataDir>` 下的单一共享存储（分支前的布局）。其余配置字段不变。
+
 ## 兼容性与安装
 
 支持 DSH Web / Desktop。DSH 启动时允许 `0.2.0-rc.2` 起的所有宿主版本（含后续预发布版）。兼容声明见 [package.json](package.json)。要求 Node.js `>=22.18`。

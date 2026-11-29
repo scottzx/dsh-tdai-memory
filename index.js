@@ -7,6 +7,13 @@
  * DshHostAdapter. The existing data directory (~/.memory-tencentdb/memory-tdai)
  * is reused as-is, so previously accumulated memories stay available.
  *
+ * Fork note: this fork isolates memory per agent. Each superagent Session (and
+ * its companion) gets its own store under `<dataDir>/agents/<id>/` and its own
+ * TdaiCore; the master Session and ticket workers share `agents/_shared/`, which
+ * adopts the pre-fork single store on first start. See namespaces.js,
+ * core-registry.js and memory-core.js. Set `isolatePerAgent: false` to fall
+ * back to the single shared store at `<dataDir>`.
+ *
  * Wiring:
  *  - `session/event` (turn/start, turn/end) -> L0 capture + pipeline trigger
  *  - `system-prompt/assemble` waterfall -> per-turn recall injection
@@ -21,9 +28,10 @@ import os from "node:os";
 import { join } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { TdaiCore } from "./vendor/tdai/core/tdai-core.js";
 import { parseConfig } from "./vendor/tdai/config.js";
-import { StandaloneHostAdapter } from "./vendor/tdai/adapters/standalone/host-adapter.js";
+import { createCoreRegistry } from "./core-registry.js";
+import { createTdaiCore } from "./memory-core.js";
+import { SHARED_NAMESPACE, agentsRoot, migrateLegacyStore, namespaceOfSession, storeDirForNamespace } from "./namespaces.js";
 import { createRecallCache, recallWithTimeout } from "./recall-runtime.js";
 
 /** Cordis plugin name. */
@@ -80,6 +88,9 @@ const Config = z.object({
   }).default({}),
   /** Register the two search tools. */
   toolsEnabled: z.boolean().default(true),
+  /** Isolate memory per superagent (`<dataDir>/agents/<id>/`). Off: one shared
+   *  store at `<dataDir>`, the pre-fork layout, for rollback. */
+  isolatePerAgent: z.boolean().default(true),
 }).volatile();
 
 /**
@@ -127,15 +138,19 @@ function runtimeConfigOf(config) {
 
 function apply(ctx, config) {
   // ── build-once state (rebuildable) ───────────────────────────────────────
-  // TdaiCore is built once from the resolved row config: the composition entry
-  // as base with the Plugins-page values merged in by the host (settings.yaml is
-  // no longer a config source since v0.4.0 — see client.js `configForms`). The
-  // build is deferred past the 0ms window so web/headless boots are never
-  // blocked on TdaiCore's stores and embedding client.
-  let core = null;
+  // The TDAI configuration is built once from the resolved row config: the
+  // composition entry as base with the Plugins-page values merged in by the host
+  // (settings.yaml is no longer a config source since v0.4.0 — see client.js
+  // `configForms`). Cores are NOT built here: each namespace gets its own core,
+  // created on first use, so the build is deferred past the 0ms window and web
+  // boots are never blocked on a namespace's stores and embedding client.
   let tdaiConfig = null;
   let dataDir = "";
   let builtOnce = false;
+  /** Whether the deferred build finished; cores are refused before that. */
+  let ready = false;
+  /** Isolation mode the current build bound its cores to; a config edit applies on reload. */
+  let isolated = true;
 
   /** turn id of the last turn/end per session (capture trigger). */
   const lastTurnEnd = new Map();
@@ -143,8 +158,8 @@ function apply(ctx, config) {
   const capturedTurns = new Map();
   /** turn/start timestamp per session (L0 capture cursor floor). */
   const turnStarts = new Map();
-  /** session keys seen this process (for final L1 flush on teardown). */
-  const seenSessions = new Set();
+  /** namespace per session key seen this process (final L1 flush on teardown). */
+  const seenSessions = new Map();
   /** recall cache per session: same user text within TTL reuses the result. */
   const recallCache = createRecallCache();
 
@@ -167,19 +182,53 @@ function apply(ctx, config) {
     warn: (m) => log("warn", m),
     error: (m) => log("error", m),
   };
+  // Store lifecycle lines are always reported (not verbose-gated): an operator
+  // must be able to tell which namespace got which store, and where it lives.
+  const storeLog = (level, m) => {
+    const text = `[tdai-memory] ${m}`;
+    if (level === "warn") ctx.logger.warn(text);
+    else if (level === "error") ctx.logger.error(text);
+    else ctx.logger.info(text);
+  };
 
-  // ── core construction (rebuildable) ──────────────────────────────────────
+  // ── per-namespace cores ──────────────────────────────────────────────────
+  // One core (and therefore one store) per memory namespace; see namespaces.js
+  // for the rule and core-registry.js for the lifecycle.
+  const cores = createCoreRegistry({ create: createCore, log: storeLog });
+
+  /** Namespace a Session id belongs to, as bound by the current build. */
+  function namespaceFor(sessionId) {
+    return isolated ? namespaceOfSession(sessionId) : SHARED_NAMESPACE;
+  }
+
+  /** Build the core of one namespace, bound to that namespace's store dir. */
+  async function createCore(namespace) {
+    if (!tdaiConfig || !dataDir) {
+      throw new Error("tdai-memory is still initializing; retry this call in a moment");
+    }
+    const storeDir = storeDirForNamespace(dataDir, namespace);
+    const core = await createTdaiCore({ config: tdaiConfig, dataDir: storeDir, logger });
+    const key = tdaiConfig.llm.apiKey || "";
+    storeLog("info", `store ready: namespace=${namespace} dataDir=${storeDir} llm=${tdaiConfig.llm.model} apiKey=${key ? `${key.slice(0, 6)}…` : "<empty>"} embedding=${tdaiConfig.embedding.model}`);
+    return core;
+  }
+
+  /** The caller's core, or a clear error while the first build is in flight. */
+  async function requireCore(sessionId) {
+    const namespace = namespaceFor(sessionId);
+    if (!ready) throw new Error("tdai-memory is still initializing; retry this call in a moment");
+    return cores.get(namespace);
+  }
+
+  // ── configuration build (rebuildable) ────────────────────────────────────
   async function build(cfg) {
     if (cfg?.llm?.apiKey) {
       log("debug", `build: using settings config (apiKey=${cfg.llm.apiKey.slice(0, 6)}…)`);
     }
-    // Tear down the previous core, if any (first build has none).
-    const previous = core;
-    if (previous) {
-      await previous.destroy().catch((error) => {
-        log("warn", `previous core destroy failed: ${String(error)}`);
-      });
-    }
+    // A rebuild replaces every store binding: stop serving the old config, then
+    // tear down each namespace's core (the next use rebuilds it lazily).
+    ready = false;
+    await cores.destroyAll();
     dataDir = cfg.dataDir || join(os.homedir(), ".memory-tencentdb", "memory-tdai");
     const nextConfig = parseConfig({
       timezone: "system",
@@ -209,32 +258,21 @@ function apply(ctx, config) {
         sessionId: cfg.llm.sessionId,
       },
     });
-    const nextHostAdapter = new StandaloneHostAdapter({
-      dataDir,
-      llmConfig: {
-        baseUrl: nextConfig.llm.baseUrl,
-        apiKey: nextConfig.llm.apiKey,
-        model: nextConfig.llm.model,
-        maxTokens: nextConfig.llm.maxTokens,
-        timeoutMs: nextConfig.llm.timeoutMs,
-        sendSessionHeader: nextConfig.llm.sendSessionHeader,
-        sessionHeaderName: nextConfig.llm.sessionHeaderName,
-        sessionId: nextConfig.llm.sessionId,
-        dataDir,
-      },
-      logger,
-      defaultUserId: "dsh-user",
-      platform: "dsh",
-    });
-    const nextCore = new TdaiCore({ hostAdapter: nextHostAdapter, config: nextConfig, instanceId: "dsh" });
-    // Publish before initialize so concurrent flush listeners already use the
-    // new core; initialize() only sets up stores/pipeline.
     tdaiConfig = nextConfig;
-    core = nextCore;
     recallCache.clear();
-    await nextCore.initialize();
+    isolated = cfg.isolatePerAgent !== false;
+    if (!isolated) {
+      storeLog("warn", "per-agent memory isolation disabled (isolatePerAgent: false); every Session shares the legacy store");
+    } else {
+      // The pre-fork store becomes `_shared`; a specialist never adopts it.
+      await migrateLegacyStore(dataDir, storeLog).catch((error) => {
+        storeLog("warn", `legacy store migration failed: ${String(error)}; continuing with the existing layout`);
+      });
+      storeLog("info", `per-agent memory isolation enabled; one store per namespace under ${agentsRoot(dataDir)}/`);
+    }
+    ready = true;
     const key = nextConfig.llm.apiKey || "";
-    log("info", `initialized (dataDir=${dataDir}, llm=${nextConfig.llm.model}, apiKey=${key ? `${key.slice(0, 6)}…` : "<empty>"}, embedding=${nextConfig.embedding.model})`);
+    storeLog("info", `configured (dataDir=${dataDir}, llm=${nextConfig.llm.model}, apiKey=${key ? `${key.slice(0, 6)}…` : "<empty>"}, embedding=${nextConfig.embedding.model})`);
   }
 
   // ── capture: triggered on session/flush (awaitable; runs before process
@@ -252,13 +290,15 @@ function apply(ctx, config) {
       const turnId = lastTurnEnd.get(session.id);
       if (turnId === undefined || capturedTurns.get(session.id) === turnId) return;
       capturedTurns.set(session.id, turnId);
-      seenSessions.add(session.id);
+      const namespace = namespaceFor(session.id);
+      seenSessions.set(session.id, namespace);
       const startedAt = turnStarts.get(session.id) ?? Date.now();
-      await captureTurn(session, startedAt);
+      await captureTurn(session, startedAt, namespace);
       if (isOneShot) {
         // Run pending L1 extraction to completion before the process exits.
-        await core?.handleSessionEnd(session.id).catch((error) => {
-          ctx.logger.warn(`[tdai-memory] L1 flush failed: ${String(error)}`);
+        const core = await cores.get(namespace);
+        await core.handleSessionEnd(session.id).catch((error) => {
+          ctx.logger.warn(`[tdai-memory] L1 flush failed for namespace ${namespace}: ${String(error)}`);
         });
       }
     } catch (error) {
@@ -266,7 +306,7 @@ function apply(ctx, config) {
     }
   });
 
-  async function captureTurn(session, startedAt) {
+  async function captureTurn(session, startedAt, namespace) {
     if (!tdaiConfig?.capture.enabled) return;
     const derived = session.deriveMessages();
     // Start from the last REAL user message. DSH injects synthetic user-role
@@ -294,6 +334,8 @@ function apply(ctx, config) {
       .filter(Boolean);
     if (messages.length === 0) return;
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    // Capture into the caller's namespace only.
+    const core = await cores.get(namespace);
     const result = await core.handleTurnCommitted({
       userText: lastUser?.content ?? "",
       assistantText: "",
@@ -301,7 +343,7 @@ function apply(ctx, config) {
       sessionKey: session.id,
       startedAt,
     });
-    ctx.logger.debug(`[tdai-memory] captured turn: l0=${result.l0RecordedCount} notified=${result.schedulerNotified} vectors=${result.l0VectorsWritten}`);
+    ctx.logger.debug(`[tdai-memory] captured turn in namespace ${namespace}: l0=${result.l0RecordedCount} notified=${result.schedulerNotified} vectors=${result.l0VectorsWritten}`);
   }
 
   // ── recall injection ────────────────────────────────────────────────────
@@ -315,6 +357,7 @@ function apply(ctx, config) {
         const agents = ctx.get("agents");
         const agent = agents?.get?.(session.id);
         if (!agent?.ctx) return;
+        const namespace = namespaceFor(session.id);
         agent.ctx.on("system-prompt/assemble", async (assembly, context) => {
           try {
             if (!tdaiConfig?.recall.enabled) return assembly;
@@ -326,14 +369,16 @@ function apply(ctx, config) {
             if (cached !== undefined) {
               return injectRecall(assembly, cached);
             }
-            const recallCore = core;
+            // Recall from the caller's namespace only.
+            const recallCore = await cores.get(namespace);
             const result = await recallWithTimeout(
               () => recallCore.handleBeforeRecall(text, session.id), tdaiConfig.recall.timeoutMs + 1000,
             );
-            if (core === recallCore) recallCache.set(session.id, text, result);
+            // Do not cache a result computed against a core that a rebuild replaced.
+            if (cores.peek(namespace) === recallCore) recallCache.set(session.id, text, result);
             return injectRecall(assembly, result ?? {});
           } catch (error) {
-            ctx.logger.warn(`[tdai-memory] recall failed: ${String(error)}`);
+            ctx.logger.warn(`[tdai-memory] recall failed for namespace ${namespace}: ${String(error)}`);
             return assembly;
           }
         });
@@ -359,12 +404,6 @@ function apply(ctx, config) {
   let toolsDeferred = false;
   let toolsDisposers = [];
 
-  /** The core, or a clear error while the first build is still in flight. */
-  function requireCore() {
-    if (!core) throw new Error("tdai-memory is still initializing; retry this call in a moment");
-    return core;
-  }
-
   function registerTools(tools) {
     if (toolsRegistered) return;
     if (typeof tools?.register !== "function") {
@@ -386,8 +425,11 @@ function apply(ctx, config) {
           schema: { type: "string" },
           render: (_args, value) => [{ type: "text", text: value }],
         },
-        async execute(args) {
-          const result = await requireCore().searchMemories({ query: args.query, limit: args.limit ?? 5 });
+        // The calling Session decides the namespace: a tool never searches
+        // another superagent's memory.
+        async execute(args, exec) {
+          const core = await requireCore(exec?.agent?.session?.id);
+          const result = await core.searchMemories({ query: args.query, limit: args.limit ?? 5 });
           return result.text;
         },
       })),
@@ -404,8 +446,9 @@ function apply(ctx, config) {
           schema: { type: "string" },
           render: (_args, value) => [{ type: "text", text: value }],
         },
-        async execute(args) {
-          const result = await requireCore().searchConversations({ query: args.query, limit: args.limit ?? 5 });
+        async execute(args, exec) {
+          const core = await requireCore(exec?.agent?.session?.id);
+          const result = await core.searchConversations({ query: args.query, limit: args.limit ?? 5 });
           return result.text;
         },
       })),
@@ -471,36 +514,39 @@ function apply(ctx, config) {
   // Configuration lives in the Plugins page (client.js → configForms), i.e. in
   // this row's own config. Because the row schema is `.volatile()`, an edit is
   // applied to the running fiber in place — the loader reports it as
-  // `loader/volatile-update` (the tools above re-sync on it) — while TdaiCore
-  // is built at startup, so an edit that must reach the core needs a plugin
-  // reload. Legacy settings documents are only reported here.
+  // `loader/volatile-update` (the tools above re-sync on it) — while the TDAI
+  // configuration and the per-namespace cores are built at startup, so an edit
+  // that must reach them needs a plugin reload. Legacy settings documents are
+  // only reported here.
   ctx.on("settings/document-updated", (id) => {
-    if (id === NS) ctx.logger.warn("[tdai-memory] settings updated; restart to apply (TdaiCore is built at startup)");
+    if (id === NS) ctx.logger.warn("[tdai-memory] settings updated; restart to apply (the TDAI configuration is built at startup)");
   });
 
   // Deferred first build (see the note at the top of apply).
   setTimeout(() => {
     if (!builtOnce) {
       builtOnce = true;
-      void build(runtimeConfigOf(config));
+      void build(runtimeConfigOf(config)).catch((error) => {
+        storeLog("error", `initialization failed: ${String(error)}`);
+      });
     }
   }, 500);
 
   // ── lifecycle ────────────────────────────────────────────────────────────
   ctx.effect(() => {
     return async () => {
+      ready = false;
       // Final flush: run pending L1 extraction for every session seen this
       // process and wait for it to finish (headless exits right after the
       // tree disposes, so this is what makes extraction complete in one-shot
       // runs). Unknown keys are tolerated as no-ops.
-      for (const sessionKey of seenSessions) {
-        await core?.handleSessionEnd(sessionKey).catch((error) => {
-          ctx.logger.warn(`[tdai-memory] final L1 flush failed for ${sessionKey}: ${String(error)}`);
+      for (const [sessionKey, namespace] of seenSessions) {
+        await cores.peek(namespace)?.handleSessionEnd(sessionKey).catch((error) => {
+          ctx.logger.warn(`[tdai-memory] final L1 flush failed for ${sessionKey} in namespace ${namespace}: ${String(error)}`);
         });
       }
-      await core?.destroy().catch((error) => {
-        ctx.logger.warn(`[tdai-memory] destroy failed: ${String(error)}`);
-      });
+      // Destroy every core: a plugin teardown must not leak a store.
+      await cores.dispose();
     };
   }, "tdai-memory.cleanup()");
 }
