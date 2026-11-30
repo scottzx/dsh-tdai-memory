@@ -11,7 +11,7 @@
  *  - `superagent-companion-<id>` its companion, which advises it -> `agent:<id>`
  *  - everything else             master Session, `worker-…`, …   -> `_shared`
  */
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -88,6 +88,42 @@ export function agentsRoot(dataDir) {
 /** Store directory of a namespace: `<dataDir>/agents/<slug>`. */
 export function storeDirForNamespace(dataDir, namespace) {
   return join(agentsRoot(dataDir), namespaceSlug(namespace));
+}
+
+/**
+ * Namespaces whose store already exists: every directory under
+ * `<dataDir>/agents/` that actually holds a `vectors.db`.
+ *
+ * Read-only by design. A cross-store search must never bring a namespace into
+ * existence just by looking for it, so a store with no data never appears here
+ * and is never created. The list is sorted, which keeps a merged ranking
+ * deterministic when scores tie.
+ *
+ * @returns namespaces (`_shared`, `agent:<id>`, …), or an empty list when the
+ *          agents directory does not exist yet.
+ */
+export function existingNamespaces(dataDir) {
+  const root = agentsRoot(dataDir);
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const namespaces = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (!existsSync(join(root, entry.name, "vectors.db"))) continue;
+    let id;
+    try {
+      id = decodeURIComponent(entry.name);
+    } catch {
+      continue;
+    }
+    if (!id) continue;
+    namespaces.push(id === SHARED_NAMESPACE ? SHARED_NAMESPACE : `${AGENT_PREFIX}${id}`);
+  }
+  return namespaces.sort();
 }
 
 /**

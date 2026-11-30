@@ -11,7 +11,10 @@
  * its companion) gets its own store under `<dataDir>/agents/<id>/` and its own
  * TdaiCore; the master Session and ticket workers share `agents/_shared/`, which
  * adopts the pre-fork single store on first start. See namespaces.js,
- * core-registry.js and memory-core.js. Set `isolatePerAgent: false` to fall
+ * core-registry.js and memory-core.js. Memory is written per agent but may be
+ * read across stores: `scope: "all"` on either search tool merges every
+ * existing agent's store (see global-search.js); writes, capture, recall and
+ * offload stay inside one namespace. Set `isolatePerAgent: false` to fall
  * back to the single shared store at `<dataDir>`.
  *
  * Wiring:
@@ -30,8 +33,9 @@ import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { parseConfig } from "./vendor/tdai/config.js";
 import { createCoreRegistry } from "./core-registry.js";
-import { createTdaiCore } from "./memory-core.js";
-import { SHARED_NAMESPACE, agentsRoot, migrateLegacyStore, namespaceOfSession, storeDirForNamespace } from "./namespaces.js";
+import { createTdaiCore, searchConversationsIn, searchMemoriesIn } from "./memory-core.js";
+import { SHARED_NAMESPACE, agentsRoot, existingNamespaces, migrateLegacyStore, namespaceOfSession, storeDirForNamespace } from "./namespaces.js";
+import { formatGlobalResults, scopeOf, searchStores } from "./global-search.js";
 import { createRecallCache, recallWithTimeout } from "./recall-runtime.js";
 
 /** Cordis plugin name. */
@@ -218,6 +222,32 @@ function apply(ctx, config) {
     const namespace = namespaceFor(sessionId);
     if (!ready) throw new Error("tdai-memory is still initializing; retry this call in a moment");
     return cores.get(namespace);
+  }
+
+  /**
+   * `scope: "all"`: search every store that already exists and merge by score.
+   *
+   * The namespaces come from `agents/` directories that already hold a
+   * `vectors.db`, so this never creates a store. Each one is opened through the
+   * same registry an ordinary search uses, four at a time, so a deployment with
+   * many specialists does not open every SQLite database at once. A failing
+   * store is skipped and counted, never fatal. One info line reports the store
+   * count; there is no per-store logging.
+   *
+   * @param kind `"memory"` (L1) or `"conversation"` (L0).
+   */
+  async function searchAllStores({ kind, query, limit }) {
+    if (!ready) throw new Error("tdai-memory is still initializing; retry this call in a moment");
+    const namespaces = existingNamespaces(dataDir);
+    const search = async (namespace) => {
+      const core = await cores.get(namespace);
+      return kind === "memory"
+        ? searchMemoriesIn(core, { query, limit })
+        : searchConversationsIn(core, { query, limit });
+    };
+    const found = await searchStores({ namespaces, search, limit, log: storeLog });
+    storeLog("info", `scope=all search (${kind}): stores=${found.storesSearched} failed=${found.storesFailed}`);
+    return found;
   }
 
   // ── configuration build (rebuildable) ────────────────────────────────────
@@ -416,40 +446,65 @@ function apply(ctx, config) {
         name: "tdai_memory_search",
         description:
           "Search structured long-term memories (facts, preferences, and experiences extracted from past conversations). " +
-          "Use this to recall what the user told you or what happened in earlier sessions.",
+          "Use this to recall what the user told you or what happened in earlier sessions. " +
+          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's memory, " +
+          "where each result is labelled with the namespace (agent) it came from.",
         parameters: {
           query: { type: "string", required: true, description: "The memory to search for." },
           limit: { type: "integer", description: "Maximum results (default 5)." },
+          scope: {
+            type: "string",
+            enum: ["own", "all"],
+            default: "own",
+            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace.",
+          },
         },
         output: {
           schema: { type: "string" },
           render: (_args, value) => [{ type: "text", text: value }],
         },
-        // The calling Session decides the namespace: a tool never searches
-        // another superagent's memory.
+        // The calling Session decides the namespace for `scope: "own"`: an
+        // ordinary tool never searches another superagent's memory. Only an
+        // explicit `scope: "all"` crosses store boundaries, read-only.
         async execute(args, exec) {
-          const core = await requireCore(exec?.agent?.session?.id);
-          const result = await core.searchMemories({ query: args.query, limit: args.limit ?? 5 });
-          return result.text;
+          const limit = args.limit ?? 5;
+          if (scopeOf(args.scope) === "own") {
+            const core = await requireCore(exec?.agent?.session?.id);
+            const result = await core.searchMemories({ query: args.query, limit });
+            return result.text;
+          }
+          return formatGlobalResults("memory", await searchAllStores({ kind: "memory", query: args.query, limit }));
         },
       })),
       tools.register(defineTool({
         name: "tdai_conversation_search",
         description:
           "Search raw past conversation logs (L0) by keyword. Use this to look up exact quotes or details " +
-          "that structured memory search does not cover.",
+          "that structured memory search does not cover. " +
+          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's logs, " +
+          "where each result is labelled with the namespace (agent) it came from.",
         parameters: {
           query: { type: "string", required: true, description: "Text to find in past conversations." },
           limit: { type: "integer", description: "Maximum results (default 5)." },
+          scope: {
+            type: "string",
+            enum: ["own", "all"],
+            default: "own",
+            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace.",
+          },
         },
         output: {
           schema: { type: "string" },
           render: (_args, value) => [{ type: "text", text: value }],
         },
         async execute(args, exec) {
-          const core = await requireCore(exec?.agent?.session?.id);
-          const result = await core.searchConversations({ query: args.query, limit: args.limit ?? 5 });
-          return result.text;
+          const limit = args.limit ?? 5;
+          if (scopeOf(args.scope) === "own") {
+            const core = await requireCore(exec?.agent?.session?.id);
+            const result = await core.searchConversations({ query: args.query, limit });
+            return result.text;
+          }
+          return formatGlobalResults("conversation", await searchAllStores({ kind: "conversation", query: args.query, limit }));
         },
       })),
     ];
