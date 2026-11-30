@@ -36,7 +36,7 @@ import { createCoreRegistry } from "./core-registry.js";
 import { createTdaiCore, searchConversationsIn, searchMemoriesIn } from "./memory-core.js";
 import { SHARED_NAMESPACE, agentsRoot, existingNamespaces, migrateLegacyStore, namespaceOfSession, storeDirForNamespace } from "./namespaces.js";
 import { formatGlobalResults, scopeOf, searchStores } from "./global-search.js";
-import { createRecallCache, recallWithTimeout } from "./recall-runtime.js";
+import { createRecallCache, isRealUserMessage, recallWithTimeout } from "./recall-runtime.js";
 
 /** Cordis plugin name. */
 const name = "tdai-memory";
@@ -96,20 +96,6 @@ const Config = z.object({
    *  store at `<dataDir>`, the pre-fork layout, for rollback. */
   isolatePerAgent: z.boolean().default(true),
 }).volatile();
-
-/**
- * Whether a derived message is real human input.
- *
- * A `"user"` role alone is not enough: DSH injects synthetic user-role
- * context (system reminders, runtime context, skill catalogs, goal rounds,
- * tool results, …) that must never be treated as user input. Real input is
- * distinguished by `message.source.kind === "user"` (see dsh-llm Message
- * types). Messages without a `source` (older harnesses) are treated as real
- * input to stay compatible.
- */
-function isRealUserMessage(m) {
-  return m?.role === "user" && (m.source == null || m.source.kind === "user");
-}
 
 /** Extract plain text from a dsh message content (block array or string). */
 function extractText(content) {
@@ -339,10 +325,10 @@ function apply(ctx, config) {
   async function captureTurn(session, startedAt, namespace) {
     if (!tdaiConfig?.capture.enabled) return;
     const derived = session.deriveMessages();
-    // Start from the last REAL user message. DSH injects synthetic user-role
-    // context (system reminders, runtime context, skill catalogs, goal
-    // rounds, …) whose `source.kind` is not "user"; those must not pollute
-    // L0 memory (issue #1).
+    // Start from the last REAL user message (human input or dsh-superagent
+    // team/group relay). DSH injects synthetic user-role context (system
+    // reminders, runtime context, skill catalogs, tool jobs, dsh-superagent
+    // notices, …) that must not pollute L0 memory (issue #1).
     const lastUserIdx = derived.findLastIndex(isRealUserMessage);
     if (lastUserIdx < 0) return;
     const messages = derived
@@ -606,4 +592,4 @@ function apply(ctx, config) {
   }, "tdai-memory.cleanup()");
 }
 
-export { Config, apply, inject, name };
+export { Config, apply, inject, isRealUserMessage, name };

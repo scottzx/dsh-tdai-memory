@@ -15,7 +15,7 @@
  * injection and never break the assembly.
  */
 import z from "@deepseek-ai/schemastery";
-import { createRecallCache, recallWithTimeout } from "./recall-runtime.js";
+import { createRecallCache, isRealUserMessage, recallWithTimeout } from "./recall-runtime.js";
 
 /** Cordis plugin name. */
 const name = "tdai-recall-inject";
@@ -41,13 +41,13 @@ function apply(ctx, config) {
       if (!agent) return assembly;
       const session = agent.session;
       if (!session) return assembly;
-      // Only real human input triggers recall. DSH injects synthetic
-      // user-role context (system reminders, runtime context, skill
-      // catalogs, …) whose source.kind is not "user"; recalling on those
-      // would pollute the prompt with irrelevant memories (issue #1).
+      // Only real user input (human messages or dsh-superagent relays) triggers
+      // recall. DSH injects synthetic user-role context (time/runtime context,
+      // skill catalogs, tool jobs, dsh-superagent notices, …) that would
+      // pollute the prompt with irrelevant memories (issue #1).
       const lastUser = [...session.deriveMessages()]
         .reverse()
-        .find((m) => m.role === "user" && (m.source == null || m.source.kind === "user"));
+        .find(isRealUserMessage);
       if (!lastUser) return assembly;
       const text = extractText(lastUser.content);
       if (!text || text.length < config.minUserTextChars) return assembly;
