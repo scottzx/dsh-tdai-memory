@@ -165,9 +165,10 @@ toolTest('both search tools take scope own|all, default own, and describe the cr
   for (const definition of definitions) {
     assert.deepEqual(definition.parameters.properties.scope, {
       type: 'string', enum: ['own', 'all'], default: 'own',
-      description: 'own (default): only this Session\'s store. all: every agent\'s store, merged by score and labelled with its namespace.',
+      description: 'own (default): only this Session\'s store. all: every agent\'s store, merged by score and labelled with its namespace; use it only on an explicit request to search the whole team.',
     }, `${definition.name} must offer scope own|all defaulting to own`);
     assert.match(definition.description, /scope: "all" to search every agent's/, `${definition.name} must describe the global read`);
+    assert.match(definition.description, /only when the caller explicitly asks/, `${definition.name} must say the global read needs an explicit request`);
   }
 });
 

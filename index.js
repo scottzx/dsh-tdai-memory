@@ -447,8 +447,8 @@ function apply(ctx, config) {
         description:
           "Search structured long-term memories (facts, preferences, and experiences extracted from past conversations). " +
           "Use this to recall what the user told you or what happened in earlier sessions. " +
-          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's memory, " +
-          "where each result is labelled with the namespace (agent) it came from.",
+          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's memory, only when the caller explicitly asks for the whole team's memory; " +
+          "each result is then labelled with the namespace (agent) it came from.",
         parameters: {
           query: { type: "string", required: true, description: "The memory to search for." },
           limit: { type: "integer", description: "Maximum results (default 5)." },
@@ -456,7 +456,7 @@ function apply(ctx, config) {
             type: "string",
             enum: ["own", "all"],
             default: "own",
-            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace.",
+            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace; use it only on an explicit request to search the whole team.",
           },
         },
         output: {
@@ -481,8 +481,8 @@ function apply(ctx, config) {
         description:
           "Search raw past conversation logs (L0) by keyword. Use this to look up exact quotes or details " +
           "that structured memory search does not cover. " +
-          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's logs, " +
-          "where each result is labelled with the namespace (agent) it came from.",
+          "By default only this Session's own memory is searched; pass scope: \"all\" to search every agent's logs, only when the caller explicitly asks for the whole team's memory; " +
+          "each result is then labelled with the namespace (agent) it came from.",
         parameters: {
           query: { type: "string", required: true, description: "Text to find in past conversations." },
           limit: { type: "integer", description: "Maximum results (default 5)." },
@@ -490,7 +490,7 @@ function apply(ctx, config) {
             type: "string",
             enum: ["own", "all"],
             default: "own",
-            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace.",
+            description: "own (default): only this Session's store. all: every agent's store, merged by score and labelled with its namespace; use it only on an explicit request to search the whole team.",
           },
         },
         output: {
