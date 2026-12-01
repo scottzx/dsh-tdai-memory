@@ -405,9 +405,16 @@ storeTest('dsh-superagent relay messages capture into the specialist namespace a
 
   const aliceAssembly = await alice.assemble({ contexts: [] });
   assert.ok(
-    aliceAssembly.contexts.some((c) => c.name === 'tdai:profile' && c.text.includes('Alice owns release coordination.')),
+    aliceAssembly.sections?.some((s) => s.name === 'tdai:profile' && s.text.includes('Alice owns release coordination.')),
     'system-prompt/assemble must trigger recall for dsh-superagent relay messages',
   );
+  assert.equal(
+    aliceAssembly.contexts?.some((c) => c.name === 'tdai:profile'), false,
+    'tdai:profile belongs in assembly.sections, not assembly.contexts',
+  );
+  const aliceAssemblyAgain = await alice.assemble({ contexts: [] });
+  assert.deepEqual(aliceAssemblyAgain.sections, aliceAssembly.sections,
+    'a cached assembly must not flap the stable profile section');
 
   // 2. Specialist receiving only dsh-superagent notice, omitted form, internal
   //    recovery/retry relays, and synthetic DSH sources: neither captured nor
@@ -452,7 +459,7 @@ storeTest('dsh-superagent relay messages capture into the specialist namespace a
   assert.equal(existsSync(join(root, 'agents', 'legacy', 'vectors.db')), true);
   assert.match(await convSearch.execute({ query: 'lotus', limit: 5 }, { agent: legacy.agent }), /lotus/);
   const legacyAssembly = await legacy.assemble({ contexts: [] });
-  assert.ok(legacyAssembly.contexts.some((c) => c.name === 'tdai:profile' && c.text.includes('Legacy specialist persona.')));
+  assert.ok(legacyAssembly.sections?.some((s) => s.name === 'tdai:profile' && s.text.includes('Legacy specialist persona.')));
 
   await mkdir(join(root, 'agents', 'human'), { recursive: true });
   await writeFile(join(root, 'agents', 'human', 'persona.md'), 'Human-chat specialist persona.');
@@ -464,5 +471,5 @@ storeTest('dsh-superagent relay messages capture into the specialist namespace a
   assert.equal(existsSync(join(root, 'agents', 'human', 'vectors.db')), true);
   assert.match(await convSearch.execute({ query: 'jasmine', limit: 5 }, { agent: human.agent }), /jasmine/);
   const humanAssembly = await human.assemble({ contexts: [] });
-  assert.ok(humanAssembly.contexts.some((c) => c.name === 'tdai:profile' && c.text.includes('Human-chat specialist persona.')));
+  assert.ok(humanAssembly.sections?.some((s) => s.name === 'tdai:profile' && s.text.includes('Human-chat specialist persona.')));
 });

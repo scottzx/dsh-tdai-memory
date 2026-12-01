@@ -36,7 +36,7 @@ import { createCoreRegistry } from "./core-registry.js";
 import { createTdaiCore, searchConversationsIn, searchMemoriesIn } from "./memory-core.js";
 import { SHARED_NAMESPACE, agentsRoot, existingNamespaces, migrateLegacyStore, namespaceOfSession, storeDirForNamespace } from "./namespaces.js";
 import { formatGlobalResults, scopeOf, searchStores } from "./global-search.js";
-import { createRecallCache, isRealUserMessage, recallWithTimeout } from "./recall-runtime.js";
+import { createRecallCache, createRecallInjector, isRealUserMessage, recallWithTimeout } from "./recall-runtime.js";
 
 /** Cordis plugin name. */
 const name = "tdai-memory";
@@ -152,6 +152,8 @@ function apply(ctx, config) {
   const seenSessions = new Map();
   /** recall cache per session: same user text within TTL reuses the result. */
   const recallCache = createRecallCache();
+  /** sticky profile / dedup state per session; cleared with the cache on rebuild. */
+  const recallInjector = createRecallInjector();
 
   // One-shot mode (dsh --profile headless): the process exits right after
   // flush, so L1 must finish inside the flush listener. In web mode the
@@ -276,6 +278,7 @@ function apply(ctx, config) {
     });
     tdaiConfig = nextConfig;
     recallCache.clear();
+    recallInjector.clear();
     isolated = cfg.isolatePerAgent !== false;
     if (!isolated) {
       storeLog("warn", "per-agent memory isolation disabled (isolatePerAgent: false); every Session shares the legacy store");
@@ -383,7 +386,7 @@ function apply(ctx, config) {
             if (!text) return assembly;
             const cached = recallCache.get(session.id, text);
             if (cached !== undefined) {
-              return injectRecall(assembly, cached);
+              return recallInjector.inject(assembly, session, cached);
             }
             // Recall from the caller's namespace only.
             const recallCore = await cores.get(namespace);
@@ -392,7 +395,7 @@ function apply(ctx, config) {
             );
             // Do not cache a result computed against a core that a rebuild replaced.
             if (cores.peek(namespace) === recallCore) recallCache.set(session.id, text, result);
-            return injectRecall(assembly, result ?? {});
+            return recallInjector.inject(assembly, session, result ?? {});
           } catch (error) {
             ctx.logger.warn(`[tdai-memory] recall failed for namespace ${namespace}: ${String(error)}`);
             return assembly;
@@ -403,14 +406,6 @@ function apply(ctx, config) {
       }
     }, 0);
   });
-
-  function injectRecall(assembly, result) {
-    const extras = [];
-    if (result.prependContext) extras.push({ name: "tdai:recall", order: 1000, text: result.prependContext });
-    if (result.appendSystemContext) extras.push({ name: "tdai:profile", order: 1001, text: result.appendSystemContext });
-    if (extras.length === 0) return assembly;
-    return { ...assembly, contexts: [...assembly.contexts, ...extras] };
-  }
 
   // ── tools ────────────────────────────────────────────────────────────────
   // `toolsEnabled` defaults to true (schema `.default(true)`), so only an

@@ -11,11 +11,21 @@
  *   - tdai:recall  — relevant L1 memories for the current user message
  *   - tdai:profile — stable persona / scene navigation context
  *
+ * Both are stabilized by the shared helper in `recall-runtime.js`: the profile
+ * lives in `assembly.sections` (stable, cacheable) and recall items in
+ * `assembly.contexts` are canonically sorted and deduplicated against the
+ * surviving `runtime-context` snapshots so DSH does not append duplicate
+ * full-context messages to the conversation.
+ *
  * The recall call is bounded by this row's `timeoutMs`; failures degrade to no
- * injection and never break the assembly.
+ * new injection (sticky profile / previous recall text are preserved) and
+ * never break the assembly.
  */
 import z from "@deepseek-ai/schemastery";
-import { createRecallCache, isRealUserMessage, recallWithTimeout } from "./recall-runtime.js";
+import {
+  createRecallCache, createRecallInjector, DEFAULT_RECALL_CACHE_TTL_MS,
+  isRealUserMessage, recallWithTimeout,
+} from "./recall-runtime.js";
 
 /** Cordis plugin name. */
 const name = "tdai-recall-inject";
@@ -26,14 +36,15 @@ const inject = ["systemPrompt", "tdaiMemory"];
 const Config = z.object({
   /** Skip recall when the user message is shorter than this. */
   minUserTextChars: z.number().default(1),
-  /** Per-session cache TTL for identical user text (ms). */
-  cacheTtlMs: z.number().default(30_000),
+  /** Per-session cache TTL for identical user text (ms). Default: 10 minutes. */
+  cacheTtlMs: z.number().default(DEFAULT_RECALL_CACHE_TTL_MS),
   /** Assembly deadline even when the memory service does not settle. */
   timeoutMs: z.number().default(4000),
 });
 
 function apply(ctx, config) {
-  const cache = createRecallCache(config.cacheTtlMs ?? 30_000);
+  const cache = createRecallCache(config.cacheTtlMs ?? DEFAULT_RECALL_CACHE_TTL_MS);
+  const injector = createRecallInjector();
 
   ctx.on("system-prompt/assemble", async (assembly, context) => {
     try {
@@ -54,13 +65,13 @@ function apply(ctx, config) {
 
       const cached = cache.get(session.id, text);
       if (cached !== undefined) {
-        return injectRecall(assembly, cached);
+        return injector.inject(assembly, session, cached);
       }
       const result = await recallWithTimeout(
         () => ctx.tdaiMemory.handleBeforeRecall(text, session.id), config.timeoutMs,
       );
       cache.set(session.id, text, result);
-      return injectRecall(assembly, result ?? {});
+      return injector.inject(assembly, session, result ?? {});
     } catch {
       return assembly;
     }
@@ -75,14 +86,6 @@ function extractText(content) {
     .map((b) => b.text)
     .join("\n")
     .trim();
-}
-
-function injectRecall(assembly, result) {
-  const extras = [];
-  if (result.prependContext) extras.push({ name: "tdai:recall", order: 1000, text: result.prependContext });
-  if (result.appendSystemContext) extras.push({ name: "tdai:profile", order: 1001, text: result.appendSystemContext });
-  if (extras.length === 0) return assembly;
-  return { ...assembly, contexts: [...assembly.contexts, ...extras] };
 }
 
 export { Config, apply, inject, name };

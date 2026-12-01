@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createRecallCache, isRealUserMessage, recallWithTimeout } from '../recall-runtime.js';
-import { apply } from '../recall-inject.js';
+import {
+  createRecallCache, createRecallInjector, DEFAULT_RECALL_CACHE_TTL_MS,
+  isRealUserMessage, recallWithTimeout,
+} from '../recall-runtime.js';
+import { apply, Config as InjectConfig } from '../recall-inject.js';
 
 test('fast recall clears its deadline timer', async t => {
   const clear = t.mock.method(globalThis, 'clearTimeout');
@@ -173,4 +180,359 @@ test('recall-inject triggers on dsh-superagent relay, user, and null source, and
   assert.equal((await nullSource.assemble()).contexts[0]?.text, 'recalled:legacy prompt');
   const userSource = mountWithMessages([{ role: 'user', source: { kind: 'user' }, content: 'direct human prompt' }]);
   assert.equal((await userSource.assemble()).contexts[0]?.text, 'recalled:direct human prompt');
+});
+
+// ── profile decoupling + deterministic recall dedup ──────────────────────────
+
+function relevantMemories(items, header = '以下是当前对话召回的相关记忆，不代表当前任务进程，仅作为参考：') {
+  return `<relevant-memories>\n${header}\n\n${items.map((item) => `- ${item}`).join('\n')}\n</relevant-memories>`;
+}
+
+function runtimeContextMessage(text) {
+  return {
+    role: 'user',
+    source: { kind: 'runtime-context', sections: [{ name: 'tdai:recall', text, interpolate: false }] },
+    content: '',
+  };
+}
+
+const recallSection = (assembly) => assembly.contexts?.find((c) => c.name === 'tdai:recall');
+const profileSection = (assembly) => assembly.sections?.find((s) => s.name === 'tdai:profile');
+
+/**
+ * Mount the recall-inject.js path with a controllable result per turn and a
+ * controllable deriveMessages() surface. cacheTtlMs: 0 forces a fresh recall
+ * each turn so the tests exercise the dedup state rather than the cache.
+ */
+function mountInject(sessionOverrides = {}, resultFor = () => ({}), config = {}) {
+  let listener;
+  const calls = [];
+  apply(
+    {
+      tdaiMemory: {
+        handleBeforeRecall: (text, sessionId) => {
+          calls.push({ text, sessionId });
+          return resultFor(calls.length);
+        },
+      },
+      on(_event, fn) { listener = fn; },
+    },
+    { minUserTextChars: 1, cacheTtlMs: 0, timeoutMs: 100, ...config },
+  );
+  const session = {
+    id: 's',
+    deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: 'question' }],
+    ...sessionOverrides,
+  };
+  return {
+    calls,
+    session,
+    assemble: (assembly = { contexts: [], sections: [] }) => listener(assembly, { agent: { session } }),
+  };
+}
+
+test('default cache TTL is 10 minutes in createRecallCache and recall-inject config', () => {
+  assert.equal(DEFAULT_RECALL_CACHE_TTL_MS, 600_000);
+  let now = 0;
+  const cache = createRecallCache(DEFAULT_RECALL_CACHE_TTL_MS, 8, () => now);
+  cache.set('s', 't', { prependContext: 'x' });
+  now = 599_999;
+  assert.equal(cache.get('s', 't')?.prependContext, 'x');
+  now = 600_000;
+  assert.equal(cache.get('s', 't'), undefined);
+  const validated = InjectConfig['~standard'].validate({}).value;
+  assert.equal(validated.cacheTtlMs, 600_000);
+});
+
+test('tdai:profile is placed in assembly.sections with interpolate:false, never in assembly.contexts', async () => {
+  const h = mountInject({ id: 'profile' }, () => ({ appendSystemContext: 'PERSONA + SCENES + GUIDE' }));
+  const out = await h.assemble({ contexts: [{ name: 'static' }], sections: [{ name: 'base' }] });
+  assert.deepEqual(profileSection(out), {
+    name: 'tdai:profile', text: 'PERSONA + SCENES + GUIDE', interpolate: false,
+  });
+  assert.equal((out.contexts ?? []).some((c) => c.name === 'tdai:profile'), false);
+  assert.equal(out.contexts[0].name, 'static');
+  assert.equal(out.sections[0].name, 'base');
+});
+
+test('a pre-existing tdai:profile section is not duplicated', async () => {
+  const h = mountInject({ id: 'dup-profile' }, () => ({ appendSystemContext: 'NEW' }));
+  const out = await h.assemble({
+    contexts: [],
+    sections: [{ name: 'tdai:profile', text: 'OLD', interpolate: false }],
+  });
+  assert.equal(out.sections.filter((s) => s.name === 'tdai:profile').length, 1);
+  assert.equal(profileSection(out).text, 'NEW');
+});
+
+test('shuffled, duplicated and variably-spaced relevant-memories items are byte-identical', async () => {
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const c = '[fact] gamma';
+  const first = mountInject({ id: 'shuffle-1' }, () => ({ prependContext: relevantMemories([a, b, c]) }));
+  const second = mountInject(
+    { id: 'shuffle-2' },
+    () => ({ prependContext: relevantMemories([`  ${c}  `, `  ${a}  `, b, a]) }),
+  );
+  const outA = await first.assemble();
+  const outB = await second.assemble();
+  assert.equal(recallSection(outA).text, recallSection(outB).text);
+  assert.equal(recallSection(outA).text, relevantMemories([a, b, c]));
+  assert.equal(recallSection(outA).interpolate, false);
+});
+
+test('recall ordering uses Unicode code points, not locale collation', async () => {
+  const items = ['Zebra', 'apple', 'Álvaro'];
+  const h = mountInject({ id: 'codepoints' }, () => ({ prependContext: relevantMemories([...items].reverse()) }));
+  const out = await h.assemble();
+  // 'Z'(90) < 'a'(97) < 'Á'(193); localeCompare could place Álvaro near apple.
+  assert.equal(recallSection(out).text, relevantMemories(['Zebra', 'apple', 'Álvaro']));
+});
+
+test('repeated and subset recalls re-emit the exact previous recall text (zero RuntimeContextProjection diff)', async () => {
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const c = '[fact] gamma';
+  let current = relevantMemories([a, b, c]);
+  const h = mountInject({ id: 'stable' }, () => ({ prependContext: current }));
+  const firstText = recallSection(await h.assemble()).text;
+  assert.equal(firstText, current);
+  assert.equal(recallSection(await h.assemble()).text, firstText);
+  current = relevantMemories([b, a]); // subset, reordered
+  assert.equal(recallSection(await h.assemble()).text, firstText);
+});
+
+test('a later turn with new items emits only the newly discovered items', async () => {
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const c = '[fact] gamma';
+  const d = '[fact] delta';
+  let current = relevantMemories([a, b, c]);
+  const h = mountInject({ id: 'new-items' }, () => ({ prependContext: current }));
+  await h.assemble();
+  current = relevantMemories([a, b, c, d]);
+  const text = recallSection(await h.assemble()).text;
+  assert.equal(text, relevantMemories([d]));
+  assert.doesNotMatch(text, /alpha|beta|gamma/);
+});
+
+test('compaction removes surviving runtime-context snapshots and resets the dedup set', async () => {
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const surface = [
+    { role: 'user', source: { kind: 'user' }, content: 'question' },
+    runtimeContextMessage(relevantMemories([a, b])),
+  ];
+  let current = relevantMemories([a, b]);
+  const h = mountInject(
+    { id: 'compact', deriveMessages: () => surface },
+    () => ({ prependContext: current }),
+  );
+  assert.equal(recallSection(await h.assemble()).text, relevantMemories([a, b]));
+
+  surface.length = 1; // DSH compacted every runtime-context message away
+  current = relevantMemories([a]); // previously seen item must be injected again
+  const text = recallSection(await h.assemble()).text;
+  assert.equal(text, relevantMemories([a]));
+  assert.doesNotMatch(text, /beta/);
+});
+
+test('a fresh injector recovers seen items purely from surviving runtime-context', async () => {
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const delivered = relevantMemories([a, b]);
+  let current = {};
+  const h = mountInject(
+    {
+      id: 'restart',
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'user' }, content: 'question' },
+        runtimeContextMessage(delivered),
+      ],
+    },
+    () => current,
+  );
+  assert.equal(recallSection(await h.assemble()).text, delivered);
+  current = { prependContext: relevantMemories([b]) }; // subset of already-delivered items
+  assert.equal(recallSection(await h.assemble()).text, delivered);
+});
+
+test('recall timeout/null preserves the sticky profile and previous recall text without flapping', async () => {
+  const a = '[fact] alpha';
+  let current = { prependContext: relevantMemories([a]), appendSystemContext: 'PERSONA' };
+  const h = mountInject({ id: 'timeout-sticky' }, () => current);
+  const first = await h.assemble();
+  assert.equal(profileSection(first).text, 'PERSONA');
+  assert.equal(recallSection(first).text, relevantMemories([a]));
+
+  current = null; // recallWithTimeout degrades to null
+  const second = await h.assemble();
+  assert.deepEqual(profileSection(second), {
+    name: 'tdai:profile', text: 'PERSONA', interpolate: false,
+  });
+  assert.equal(recallSection(second).text, relevantMemories([a]));
+  assert.equal(recallSection(second).interpolate, false);
+});
+
+test('arbitrary prependContext text is preserved cleanly without wrapping or corruption', async () => {
+  const h = mountInject({ id: 'arbitrary' }, () => ({ prependContext: '  custom recall text  ' }));
+  assert.equal(recallSection(await h.assemble()).text, 'custom recall text');
+  assert.equal(recallSection(await h.assemble()).text, 'custom recall text');
+});
+
+test('createRecallInjector.clear() discards sticky profile and dedup state', async () => {
+  const injector = createRecallInjector();
+  const session = { id: 'clear-me', deriveMessages: () => [] };
+  const first = injector.inject({ contexts: [], sections: [] }, session, {
+    prependContext: relevantMemories(['[fact] alpha']),
+    appendSystemContext: 'PERSONA',
+  });
+  assert.ok(profileSection(first) && recallSection(first));
+  injector.clear();
+  const second = injector.inject({ contexts: [], sections: [] }, session, {});
+  assert.equal(profileSection(second), undefined);
+  assert.equal(recallSection(second), undefined);
+});
+
+// ── index.js path (stubbed core, so no runtime deps are needed) ──────────────
+
+/**
+ * `index.js` imports `memory-core.js`, which pulls in the vendored LLM runner
+ * (`ai`) that is not installed in every test environment. Stub only that one
+ * module with an ESM resolve/load hook so the real plugin wiring — including
+ * its `system-prompt/assemble` listener — can be exercised here.
+ */
+const STUB_MEMORY_CORE = `
+export async function createTdaiCore() {
+  return {
+    async handleBeforeRecall(_text, _sessionId) {
+      const queue = globalThis.__TDAI_TEST_RECALL_QUEUE__ ?? [];
+      const next = queue.shift();
+      return next === undefined ? { appendSystemContext: 'PERSONA' } : next;
+    },
+    async handleTurnCommitted() { return { l0RecordedCount: 0 }; },
+    async handleSessionEnd() {},
+    async searchMemories() { return { text: '' }; },
+    async searchConversations() { return { text: '' }; },
+    async destroy() {},
+  };
+}
+export async function searchMemoriesIn() { return { text: '' }; }
+export async function searchConversationsIn() { return { text: '' }; }
+`;
+
+let indexPluginPromise;
+function loadIndexPlugin() {
+  if (!indexPluginPromise) {
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === './memory-core.js' && context.parentURL?.endsWith('/index.js')) {
+          return { url: 'data:text/javascript,tdai-stub-memory-core', shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        if (url === 'data:text/javascript,tdai-stub-memory-core') {
+          return { format: 'module', source: STUB_MEMORY_CORE, shortCircuit: true };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    indexPluginPromise = import('../index.js');
+  }
+  return indexPluginPromise;
+}
+
+test('index.js assembly path shares the stabilizer: profile in sections, recall deduped', async (t) => {
+  const plugin = await loadIndexPlugin();
+  const root = await mkdtemp(join(tmpdir(), 'tdai-index-recall-'));
+  t.after(async () => {
+    delete globalThis.__TDAI_TEST_RECALL_QUEUE__;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const handlers = new Map();
+  const agents = new Map();
+  const cleanups = [];
+  let markReady;
+  const ready = new Promise((resolve) => { markReady = resolve; });
+  const ctx = {
+    logger: {
+      debug() {},
+      info(message) {
+        if (typeof message === 'string' && message.includes('[tdai-memory] configured (')) markReady();
+      },
+      warn() {},
+      error() {},
+    },
+    tools: { register() { return () => {}; } },
+    on(event, fn) { handlers.set(event, [...(handlers.get(event) ?? []), fn]); },
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    },
+    inject() {},
+    get(service) {
+      if (service === 'tools') return this.tools;
+      if (service === 'agents') return agents;
+      return undefined;
+    },
+  };
+  async function emit(event, ...args) {
+    for (const fn of handlers.get(event) ?? []) await fn(...args);
+  }
+
+  const validated = plugin.Config['~standard'].validate({
+    dataDir: root,
+    captureEnabled: false,
+    extraction: { enabled: false },
+    recall: { enabled: true, timeoutMs: 1000 },
+    toolsEnabled: false,
+    isolatePerAgent: true,
+  }).value;
+  plugin.apply(ctx, validated);
+  await ready;
+
+  let messages = [];
+  let assembleHandler;
+  const session = { id: 'superagent-alice', deriveMessages: () => messages };
+  const agent = {
+    session,
+    ctx: { on(event, fn) { if (event === 'system-prompt/assemble') assembleHandler = fn; } },
+  };
+  agents.set(session.id, agent);
+  await emit('session/created', session);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(typeof assembleHandler, 'function');
+
+  const a = '[fact] alpha';
+  const b = '[fact] beta';
+  const c = '[fact] gamma';
+
+  globalThis.__TDAI_TEST_RECALL_QUEUE__ = [
+    { prependContext: relevantMemories([a, b]), appendSystemContext: 'PERSONA + GUIDE' },
+  ];
+  messages = [{ role: 'user', source: { kind: 'user' }, content: 'turn one' }];
+  const first = await assembleHandler({ contexts: [], sections: [] }, { agent });
+  assert.deepEqual(profileSection(first), {
+    name: 'tdai:profile', text: 'PERSONA + GUIDE', interpolate: false,
+  });
+  assert.equal((first.contexts ?? []).some((x) => x.name === 'tdai:profile'), false);
+  assert.equal(recallSection(first).text, relevantMemories([a, b]));
+
+  // New user text => fresh recall; same items reordered => zero recall diff and
+  // a sticky profile even though this result has no appendSystemContext.
+  globalThis.__TDAI_TEST_RECALL_QUEUE__ = [{ prependContext: relevantMemories([b, a]) }];
+  messages = [{ role: 'user', source: { kind: 'user' }, content: 'turn two' }];
+  const second = await assembleHandler({ contexts: [], sections: [] }, { agent });
+  assert.equal(recallSection(second).text, relevantMemories([a, b]));
+  assert.equal(profileSection(second).text, 'PERSONA + GUIDE');
+
+  // One genuinely new item => only that item is emitted.
+  globalThis.__TDAI_TEST_RECALL_QUEUE__ = [{ prependContext: relevantMemories([a, b, c]) }];
+  messages = [{ role: 'user', source: { kind: 'user' }, content: 'turn three' }];
+  const third = await assembleHandler({ contexts: [], sections: [] }, { agent });
+  assert.equal(recallSection(third).text, relevantMemories([c]));
+
+  for (const cleanup of cleanups) await cleanup();
 });
