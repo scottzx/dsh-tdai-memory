@@ -398,7 +398,15 @@ function apply(ctx, config) {
             return recallInjector.inject(assembly, session, result ?? {});
           } catch (error) {
             ctx.logger.warn(`[tdai-memory] recall failed for namespace ${namespace}: ${String(error)}`);
-            return assembly;
+            // Thrown errors (core lookup, deriveMessages, …) must degrade just
+            // like a timeout/null result: re-apply the sticky tdai:profile and
+            // previous tdai:recall text instead of returning raw `assembly`,
+            // which would flap SystemPromptProjection/RuntimeContextProjection.
+            try {
+              return recallInjector.inject(assembly, session, {});
+            } catch {
+              return assembly;
+            }
           }
         });
       } catch (error) {

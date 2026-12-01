@@ -47,10 +47,11 @@ function apply(ctx, config) {
   const injector = createRecallInjector();
 
   ctx.on("system-prompt/assemble", async (assembly, context) => {
+    // Hoisted so the catch path can still stabilize an existing session.
+    const session = context?.agent?.session;
     try {
       const agent = context?.agent;
       if (!agent) return assembly;
-      const session = agent.session;
       if (!session) return assembly;
       // Only real user input (human messages or dsh-superagent relays) triggers
       // recall. DSH injects synthetic user-role context (time/runtime context,
@@ -73,7 +74,15 @@ function apply(ctx, config) {
       cache.set(session.id, text, result);
       return injector.inject(assembly, session, result ?? {});
     } catch {
-      return assembly;
+      // A thrown error must degrade exactly like a timeout/null result: keep
+      // the sticky tdai:profile and last tdai:recall text so DSH's prompt and
+      // runtime-context projections do not flap. Guard the secondary call so
+      // a broken session can never break the assembly waterfall.
+      try {
+        return injector.inject(assembly, session, {});
+      } catch {
+        return assembly;
+      }
     }
   });
 }

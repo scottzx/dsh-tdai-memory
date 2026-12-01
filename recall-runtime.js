@@ -107,12 +107,14 @@ export function createRecallCache(ttlMs = DEFAULT_RECALL_CACHE_TTL_MS, capacity 
 
 const RELEVANT_MEMORIES_OPEN = "<relevant-memories>";
 const RELEVANT_MEMORIES_CLOSE = "</relevant-memories>";
-/** A bullet line: "- item" (leading/trailing whitespace tolerated). */
-const BULLET_LINE = /^\s*-\s+(.*?)\s*$/;
+/** A top-level tagged memory bullet at column 0: `- [tag] ...` (extra marker spacing tolerated). */
+const TOP_LEVEL_TAGGED_BULLET = /^-[ \t]+\[[^\]]+\](?:[ \t]|$)/;
+/** Fallback top-level bullet at column 0 when the block has no tagged bullets. */
+const TOP_LEVEL_PLAIN_BULLET = /^-[ \t]+/;
 /** Sentinel separating opaque (non-bullet) recall from real memory items. */
 const OPAQUE_ITEM_PREFIX = "\u0000tdai:opaque\u0000";
 
-/** Unicode code-point comparison — never `localeCompare` (LC_ALL sensitive). */
+/** UTF-16 code-unit order (`<` / `>`, deterministic and locale-independent). */
 function compareCodePoints(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -131,13 +133,34 @@ function rebuildRelevantMemories(prefix, suffix, items) {
 }
 
 /**
+ * Split recall block inner text into lines while retaining exact offsets in
+ * the ORIGINAL string. `contentEnd` excludes the actual `\n`/`\r\n` separator,
+ * so header/footer slices never assume a fixed one-character separator.
+ */
+function splitRecallLines(text) {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "\n") continue;
+    const contentEnd = i > start && text[i - 1] === "\r" ? i - 1 : i;
+    lines.push({ text: text.slice(start, contentEnd), start, contentEnd });
+    start = i + 1;
+  }
+  if (start < text.length) lines.push({ text: text.slice(start), start, contentEnd: text.length });
+  return lines;
+}
+
+/**
  * Canonicalize a TDAI `prependContext` into a stable payload.
  *
  * Returns `null` for empty input. For `<relevant-memories>` blocks the header,
- * wrapper and any surrounding text are preserved verbatim while the bullet
- * items are trimmed, deduplicated and sorted by Unicode code point. Arbitrary
- * custom text (tests, other hosts) is kept cleanly as one "opaque" item and is
- * never wrapped or otherwise mutated.
+ * wrapper and any surrounding text are preserved verbatim while the memory
+ * items are deduplicated and sorted by UTF-16 code unit. A memory item is the
+ * unindented top-level bullet PLUS every continuation line that follows it
+ * (indented sub-bullets, blank/non-bullet lines) until the next top-level
+ * bullet: those lines are kept inside the single item string and trimmed only
+ * at the entry boundary. Arbitrary custom text (tests, other hosts) is kept
+ * cleanly as one "opaque" item and is never wrapped or otherwise mutated.
  */
 function canonicalizeRecall(prependContext) {
   if (typeof prependContext !== "string" || prependContext.trim() === "") return null;
@@ -146,30 +169,46 @@ function canonicalizeRecall(prependContext) {
   if (open < 0 || close < 0) return opaquePayload(prependContext);
 
   const inner = prependContext.slice(open + RELEVANT_MEMORIES_OPEN.length, close);
-  const lines = inner.split(/\r?\n/);
-  const firstBullet = lines.findIndex((line) => BULLET_LINE.test(line));
-  if (firstBullet < 0) return opaquePayload(prependContext);
+  const lines = splitRecallLines(inner);
+  // `auto-recall.js` emits `- [tag] ${m.content}`; m.content may itself contain
+  // newlines and markdown sub-lists. A tagged bullet at column 0 starts a new
+  // memory; indented `  - ...` lines NEVER do. Only when the whole block has no
+  // tagged bullets do plain column-0 bullets define entries (custom hosts).
+  const tagged = lines.some((line) => TOP_LEVEL_TAGGED_BULLET.test(line.text));
+  const isEntryStart = (line) => tagged
+    ? TOP_LEVEL_TAGGED_BULLET.test(line.text)
+    : TOP_LEVEL_PLAIN_BULLET.test(line.text);
+  const first = lines.findIndex(isEntryStart);
+  if (first < 0) return opaquePayload(prependContext);
+
+  // Every line after an entry start belongs to that entry until the next
+  // column-0 entry start. Continuation lines (including nested bullets) stay
+  // attached to their parent instead of becoming separate top-level items.
+  const groups = [];
+  for (let i = first; i < lines.length; i += 1) {
+    if (isEntryStart(lines[i])) groups.push([i, i]);
+    else if (groups.length > 0) groups[groups.length - 1][1] = i;
+  }
 
   const items = [];
-  let lastBullet = -1;
-  for (let i = firstBullet; i < lines.length; i += 1) {
-    const match = BULLET_LINE.exec(lines[i]);
-    if (match) {
-      items.push(match[1]);
-      lastBullet = i;
-    }
+  for (const [startIdx, endIdx] of groups) {
+    // Slice the ORIGINAL text so raw lengths drive the header/footer offsets
+    // for both LF and CRLF input. Trim only the entry boundary; normalize
+    // intra-entry separators to LF so canonical output stays consistent.
+    const raw = inner.slice(lines[startIdx].start, lines[endIdx].contentEnd).trimEnd();
+    // Strip the `- ` marker (plus any extra marker spacing). The tag itself
+    // (e.g. `[fact]`) remains part of the item, preserving dedup keys.
+    items.push(raw.replace(/\r\n/g, "\n").slice(2).trimStart());
   }
   const uniqueItems = dedupSort(items);
   if (uniqueItems.length === 0) return opaquePayload(prependContext);
 
-  // Slice the ORIGINAL text rather than re-joining lines: an empty header line
-  // (the blank line TDAI puts before the bullets) must survive byte-for-byte.
-  const rawBefore = (count) => lines.slice(0, count).reduce((n, line) => n + line.length + 1, 0);
-  const headerRaw = inner.slice(0, rawBefore(firstBullet));
-  // Start after the last bullet's whole LINE (including its own whitespace),
-  // so the newline before `</relevant-memories>` stays part of the preserved
-  // tail while varying indentation/spacing never changes the canonical text.
-  const trailingRaw = inner.slice(rawBefore(lastBullet) + lines[lastBullet].length);
+  const headerRaw = inner.slice(0, lines[first].start);
+  // The footer begins right after the last entry's trimmed content, so the
+  // newline before `</relevant-memories>` and any trailing text are preserved.
+  const [lastStart, lastEnd] = groups[groups.length - 1];
+  const lastRaw = inner.slice(lines[lastStart].start, lines[lastEnd].contentEnd).trimEnd();
+  const trailingRaw = inner.slice(lines[lastStart].start + lastRaw.length);
   const prefix = `${prependContext.slice(0, open)}${RELEVANT_MEMORIES_OPEN}${headerRaw}`;
   const suffix = `${trailingRaw}${RELEVANT_MEMORIES_CLOSE}${prependContext.slice(close + RELEVANT_MEMORIES_CLOSE.length)}`;
   return {
@@ -201,8 +240,16 @@ function keysFromRecallText(text) {
  * Derive already-seen recall items and the last delivered recall text from the
  * surviving `runtime-context` snapshots on the current DSH message surface.
  *
- * This is the authoritative restart/compaction source: DSH itself removes old
- * snapshots during compaction, so the surface naturally resets the dedup set.
+ * `found` is set ONLY when a surviving runtime-context message actually holds
+ * a non-empty `tdai:recall` section. An initial DSH runtime-context that only
+ * carries `working-directory` / `sandbox` must NOT clobber in-memory state.
+ *
+ * Surviving `tdai:recall` snapshots are authoritative for partial compaction:
+ * they are the only memories still visible to the model. DSH summarizes/removes
+ * older snapshots, so memories from a compacted-away snapshot are no longer on
+ * the surface and MUST be eligible for fresh recall if matched again. `inject()`
+ * therefore REPLACES (not unions) the in-memory seen set when `found` is true.
+ * If every `tdai:recall` snapshot is gone, the reset branch replays from scratch.
  */
 function surfaceFromSession(session) {
   const messages = typeof session?.deriveMessages === "function" ? session.deriveMessages() : null;
@@ -243,16 +290,24 @@ function emptyState() {
  *   recall text is re-emitted so DSH's `deepEqualJson` check suppresses a new
  *   `runtime-context` snapshot.
  */
-export function createRecallInjector() {
+export function createRecallInjector({ capacity = 128 } = {}) {
   const states = new Map();
+  // Match createRecallCache's default cap so long-running hosts cannot leak
+  // per-session sticky profile / growing seenItems sets without bound.
+  const limit = Number.isFinite(capacity) && capacity >= 0 ? capacity : 128;
 
   function stateFor(session) {
     const id = session?.id ?? "__no_session__";
-    let state = states.get(id);
-    if (!state) {
-      state = emptyState();
+    if (states.has(id)) {
+      // Refresh recency on every access/write: Map iteration order is LRU.
+      const state = states.get(id);
+      states.delete(id);
       states.set(id, state);
+      return state;
     }
+    const state = emptyState();
+    states.set(id, state);
+    while (states.size > limit) states.delete(states.keys().next().value);
     return state;
   }
 
@@ -271,7 +326,10 @@ export function createRecallInjector() {
       sections.push({ name: "tdai:profile", text: state.stickyProfile, interpolate: false });
     }
 
-    // ── reconcile the delivery surface (restart + compaction) ─────────────
+    // ── reconcile the delivery surface (restart + partial compaction) ──────
+    // Only surviving `tdai:recall` snapshots are authoritative: they are what
+    // the model can still see. Replacing (not unioning) the seen set lets a
+    // compacted-out memory be recalled again when it matches a later turn.
     const surface = surfaceFromSession(session);
     if (surface.found) {
       state.sawRuntimeContext = true;
